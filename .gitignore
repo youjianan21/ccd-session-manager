@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+
+# 运行数据，不要提交
+raw/
+md/
+index/
+memory/
+archive/
+recycle/
+_trash/
+backup.log
+last_run.txt
+deleted_tracking.json
+settings.json
+*.lnk
