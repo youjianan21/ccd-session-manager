@@ -304,6 +304,7 @@ def scan_all():
                     "when": "",
                     "has_sub": has_sub,
                     "has_card": cid in live_cards,
+                    "ccd_archived": bool(live_cards.get(cid)),
                     "card_saved": False,
                 })
 
@@ -389,24 +390,122 @@ def _now_str():
     return datetime.now().strftime(TIME_FMT)
 
 
+def _card_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def _live_index_dirs():
+    """实时 CCD 索引目录列表：优先从现有卡片推断；索引里一张卡片都没有时，再认目录里的固定文件。"""
+    dirs = []
+    for p in glob.glob(LIVE_INDEX_GLOB, recursive=True):
+        d = os.path.dirname(p)
+        if d not in dirs:
+            dirs.append(d)
+    if not dirs and LIVE_INDEX_GLOB.endswith("local_*.json"):
+        base = LIVE_INDEX_GLOB[: -len("local_*.json")]
+        for name in ("archived-sessions.idx", "scheduled-tasks.json"):
+            for p in glob.glob(base + name):
+                d = os.path.dirname(p)
+                if d not in dirs:
+                    dirs.append(d)
+    return dirs
+
+
+def _ccd_idx_forget(sid):
+    """从新版 CCD 的归档清单 archived-sessions.idx 里去掉某个卡片 sessionId。
+
+    20.3155 起 CCD 自己也有归档：卡片里 isArchived=true，同时在索引目录的
+    archived-sessions.idx 里记下卡片 sessionId。恢复或搬走卡片后要同步清掉，
+    否则 CCD 仍把它算在归档区。旧版 CCD 没有这个文件，直接跳过。
+    """
+    if not sid:
+        return
+    for d in _live_index_dirs():
+        p = os.path.join(d, "archived-sessions.idx")
+        try:
+            with open(p, encoding="utf-8") as fh:
+                idx = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        lst = idx.get("archived") if isinstance(idx, dict) else None
+        if not isinstance(lst, list) or sid not in lst:
+            continue
+        idx["archived"] = [x for x in lst if x != sid]
+        try:
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(idx, fh, ensure_ascii=False)
+        except OSError:
+            pass
+
+
+def _mark_card_active(card_path):
+    """卡片放回 CCD 后确保处于「未归档」：isArchived 置 false，并从归档清单里去名。"""
+    card = _card_json(card_path)
+    if card.get("isArchived"):
+        card["isArchived"] = False
+        try:
+            with open(card_path, "w", encoding="utf-8") as fh:
+                json.dump(card, fh, ensure_ascii=False)
+        except OSError:
+            pass
+    _ccd_idx_forget(card.get("sessionId") or "")
+
+
 def _put_card_back(card_src, meta, cid):
     """把收存的 card.json 放回 CCD 索引：优先原路径 cardPath，不行就找其他实时索引目录。"""
     if not os.path.isfile(card_src):
         return
     candidates = [meta.get("cardPath") or ""]
-    for hit in glob.glob(LIVE_INDEX_GLOB, recursive=True):
-        d = os.path.join(os.path.dirname(hit), "local_" + cid + ".json")
+    for d0 in _live_index_dirs():
+        d = os.path.join(d0, "local_" + cid + ".json")
         if d not in candidates:
             candidates.append(d)
     for dst in candidates:
         if dst and not os.path.exists(dst):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.move(card_src, dst)
+            _mark_card_active(dst)
             return
     try:
         os.remove(card_src)  # 所有候选位置都已被占用：丢弃收存的副本
     except OSError:
         pass
+
+
+def _card_from_backup_index(cid):
+    """条目里没存 card.json 时，从备份索引 index\\local_*.json 找该会话的卡片补回 CCD 索引。
+
+    备份索引存的是 CCD 卡片的原样副本（字段完全一致）。找不到返回 False。
+    """
+    live_dirs = _live_index_dirs()
+    if not live_dirs:
+        return False
+    live_dir = live_dirs[0]
+    for hit in glob.glob(BACKUP_INDEX_GLOB):
+        try:
+            with open(hit, encoding="utf-8") as fh:
+                card = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if card.get("cliSessionId") != cid:
+            continue
+        sid = card.get("sessionId") or os.path.basename(hit)[: -len(".json")]
+        if not sid.startswith("local_"):
+            sid = "local_" + sid
+        dst = os.path.join(live_dir, sid + ".json")
+        if os.path.exists(dst):
+            return True
+        card["isArchived"] = False
+        os.makedirs(live_dir, exist_ok=True)
+        with open(dst, "w", encoding="utf-8") as fh:
+            json.dump(card, fh, ensure_ascii=False)
+        _ccd_idx_forget(sid)
+        return True
+    return False
 
 
 def archive_one(proj, cid, title, last, card_path=""):
@@ -430,6 +529,7 @@ def archive_one(proj, cid, title, last, card_path=""):
         "last": last, "archivedAt": _now_str(),
     }
     if card_path and os.path.isfile(card_path):
+        _ccd_idx_forget(_card_json(card_path).get("sessionId") or "")
         shutil.move(card_path, os.path.join(dst_root, "card.json"))
         meta["cardPath"] = card_path
     with open(os.path.join(dst_root, "meta.json"), "w", encoding="utf-8") as fh:
@@ -457,7 +557,11 @@ def restore_one(proj, cid):
         dst_sub = os.path.join(dst_proj, cid)
         if not os.path.exists(dst_sub):
             shutil.move(src_sub, dst_sub)
-    _put_card_back(os.path.join(src_root, "card.json"), meta, cid)
+    card_src = os.path.join(src_root, "card.json")
+    if os.path.isfile(card_src):
+        _put_card_back(card_src, meta, cid)
+    else:
+        _card_from_backup_index(cid)
     try:
         os.remove(os.path.join(src_root, "meta.json"))
         os.rmdir(src_root)
@@ -484,6 +588,7 @@ def delete_to_recycle(row, card_paths):
             shutil.move(sub, os.path.join(dst, cid))
         card_path = card_paths.get(cid, "")
         if card_path and os.path.isfile(card_path):
+            _ccd_idx_forget(_card_json(card_path).get("sessionId") or "")
             shutil.move(card_path, os.path.join(dst, "card.json"))
     else:  # STATE_ARCHIVED
         aroot = os.path.join(ARCHIVE_ROOT, proj, cid)
@@ -498,10 +603,12 @@ def delete_to_recycle(row, card_paths):
             shutil.move(sub, os.path.join(dst, cid))
         acard = os.path.join(aroot, "card.json")
         if os.path.isfile(acard):
+            _ccd_idx_forget(_card_json(acard).get("sessionId") or "")
             shutil.move(acard, os.path.join(dst, "card.json"))
             card_path = ameta.get("cardPath", "")
         elif card_paths.get(cid) and os.path.isfile(card_paths[cid]):
             card_path = card_paths[cid]  # 旧版归档没带走卡片，卡片还在 CCD 索引里
+            _ccd_idx_forget(_card_json(card_path).get("sessionId") or "")
             shutil.move(card_path, os.path.join(dst, "card.json"))
         try:
             os.remove(os.path.join(aroot, "meta.json"))
@@ -539,7 +646,11 @@ def restore_from_recycle(proj, cid):
         dst_sub = os.path.join(dst_proj, cid)
         if not os.path.exists(dst_sub):
             shutil.move(src_sub, dst_sub)
-    _put_card_back(os.path.join(src_root, "card.json"), meta, cid)
+    card_src = os.path.join(src_root, "card.json")
+    if os.path.isfile(card_src):
+        _put_card_back(card_src, meta, cid)
+    else:
+        _card_from_backup_index(cid)
     try:
         os.remove(os.path.join(src_root, "meta.json"))
         os.rmdir(src_root)
@@ -638,7 +749,7 @@ class App(tk.Tk):
             tree.heading(c, command=lambda col=c: self._sort_by(col))
         tree.column("chk", width=36, anchor="center", stretch=False)
         tree.column("title", width=390, anchor="w")
-        tree.column("status", width=130, anchor="center", stretch=False)
+        tree.column("status", width=165, anchor="center", stretch=False)
         tree.column("last", width=150, anchor="center", stretch=False)
         tree.column("size", width=185, anchor="w", stretch=False)
         tree.column("detail", width=250, anchor="w", stretch=False)
@@ -693,6 +804,10 @@ class App(tk.Tk):
             parts.append("含子代理")
         if st == STATE_DELETED:
             parts.append("卡片已收存" if r["card_saved"] else "未带卡片")
+        elif st == STATE_LIVE and not r["has_card"]:
+            parts.append("无 CCD 卡片（CCD 看不到）")
+        elif st == STATE_LIVE and r.get("ccd_archived"):
+            parts.append("卡片在，CCD 归在归档区")
         else:
             parts.append("卡片在" if r["has_card"] else "无卡片")
         return " · ".join(parts)
@@ -701,6 +816,12 @@ class App(tk.Tk):
         checked = r["id"] in self.checked
         mark = "☑" if checked else "☐"
         status = STATE_TEXT[r["state"]] + (PENDING_TEXT[r["state"]] if checked else "")
+        if r["state"] == STATE_LIVE and not r["has_card"]:
+            # 正文还在未归档目录，但没有 CCD 卡片（CCD 里不显示）——不叫「活跃」以免自相矛盾
+            status = "○ 仅正文" + (PENDING_TEXT[STATE_LIVE] if checked else "")
+        elif r["state"] == STATE_LIVE and r.get("ccd_archived"):
+            # 新版 CCD 自己把它归档了：正文还在 projects 里，但 CCD 列表里在归档区
+            status = "◐ CCD已归档" + (PENDING_TEXT[STATE_LIVE] if checked else "")
         return (
             mark, r["title"], status, fmt_time(r["last"]),
             f"{self._bar(r['size'])} {fmt_size(r['size'])}",
@@ -934,6 +1055,12 @@ class App(tk.Tk):
             text += "归档的对话连卡片一起收走，重新打开 Claude 桌面端后不再显示。"
         elif to_res:
             text += "恢复需重新打开 Claude 桌面端后才会出现在列表里。"
+        if to_res:
+            _t2, live_cards2, _p2 = load_indices()
+            no_card = [r for r in to_res if r["id"] not in live_cards2]
+            if no_card:
+                text += (f"\n注意：恢复的 {len(no_card)} 个会话没有 CCD 卡片（CCD 列表里不会显示），"
+                         "回收站/归档里没存卡片、备份索引里也没找到。")
         if fail:
             text += f"\n失败 {fail} 个：\n" + "\n".join(msgs[:10])
         messagebox.showinfo("应用结果", text, parent=self)
@@ -1196,6 +1323,11 @@ class RecycleWindow(tk.Toplevel):
             fail += int(not good)
         self.app.refresh()
         text = f"已还原 {ok} 个，重新打开 Claude 桌面端后出现在列表里。"
+        _t2, live_cards2, _p2 = load_indices()
+        no_card = [r for r in rows if r["id"] not in live_cards2]
+        if no_card:
+            text += (f"\n注意：其中 {len(no_card)} 个没有 CCD 卡片（CCD 列表里不会显示），"
+                     "回收站里没存卡片、备份索引里也没找到。")
         if fail:
             text += f"\n失败 {fail} 个（可能活跃目录里已有同名会话）。"
         messagebox.showinfo("结果", text, parent=self)
